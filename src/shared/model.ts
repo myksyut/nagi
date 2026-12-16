@@ -1,5 +1,6 @@
 import type { ProjectColor } from "./palette";
 import type { Points, Priority } from "./priority-points";
+import type { GateKind, GateStatus, WorkState } from "./work-state";
 
 /**
  * タスクとプロジェクトの形。D1 の行（src/worker/db/schema.ts）と同じ形で、
@@ -43,6 +44,12 @@ export type Task = {
   priority: Priority | null;
   /** 工数（1・2・3・5・8・13）。なしは null（3 番目の版で追加。priority-points.ts） */
   points: Points | null;
+  /** 作業状態（6 番目の版で追加。work-state.ts）。done のときだけ completedAt が入る */
+  state: WorkState;
+  /** Gate が指す操作。なしは null（6 番目の版で追加。gateStatus と対で入る） */
+  gate: GateKind | null;
+  /** Gate の承認の状態（承認待ち・承認済み）。なしは null */
+  gateStatus: GateStatus | null;
   createdAt: string;
   updatedAt: string;
   /** 削除した時刻（論理削除）。サーバーは 30 日後に物理削除する */

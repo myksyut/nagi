@@ -11,6 +11,7 @@ import {
   type Task,
 } from "../../shared/model";
 import type { ParsedMutationBatch, ProjectChanges, TaskChanges } from "../../shared/mutations";
+import { isGateConsistent, isStateConsistent } from "../../shared/work-state";
 import type { Db } from "../db/client";
 import { appliedMutations, meta, projects, tasks } from "../db/schema";
 import { metaRow } from "./meta";
@@ -28,8 +29,27 @@ export type MutateOutcome =
 /** 検証に使うタスクの項目 */
 type TaskFacts = Pick<
   Task,
-  "bucket" | "scheduledOn" | "projectId" | "checklist" | "completedAt" | "startedAt" | "deletedAt"
+  | "bucket"
+  | "scheduledOn"
+  | "projectId"
+  | "checklist"
+  | "completedAt"
+  | "startedAt"
+  | "deletedAt"
+  | "state"
+  | "gate"
+  | "gateStatus"
 >;
+
+/**
+ * completedAt だけを変える操作（API の版 3 の nagi の完了・完了の取り消し）に、そろう state を足す。
+ * state を送ってくる操作はそのまま（そろっていなければ、あとの検証で state_mismatch）
+ */
+function withConsistentState(current: TaskFacts, changes: TaskChanges): TaskChanges {
+  if (changes.completedAt === undefined || changes.state !== undefined) return changes;
+  if (changes.completedAt !== null) return { ...changes, state: "done" };
+  return current.state === "done" ? { ...changes, state: "todo" } : changes;
+}
 type ProjectFacts = { archivedAt: string | null; deletedAt: string | null };
 
 type NewTask = Omit<typeof tasks.$inferInsert, "userId" | "createdAt" | "updatedAt" | "seq">;
@@ -127,6 +147,9 @@ async function loadFacts(db: Db, userId: string, batch: ParsedMutationBatch) {
     completedAt: tasks.completedAt,
     startedAt: tasks.startedAt,
     deletedAt: tasks.deletedAt,
+    state: tasks.state,
+    gate: tasks.gate,
+    gateStatus: tasks.gateStatus,
   };
   const createsTask = batch.mutations.some((mutation) => mutation.type === "task.create");
   const createsProject = batch.mutations.some((mutation) => mutation.type === "project.create");
@@ -246,20 +269,25 @@ function planWrites(
           completedAt: null,
           startedAt: null,
           deletedAt: null,
+          state: task.state ?? "todo",
+          gate: task.gate,
+          gateStatus: task.gateStatus,
         };
         if (!isScheduleConsistent(facts)) throw new Rejection("schedule_mismatch", index);
+        if (!isStateConsistent(facts)) throw new Rejection("state_mismatch", index);
+        if (!isGateConsistent(facts)) throw new Rejection("gate_mismatch", index);
         if (task.projectId !== null) assertAttachable(task.projectId, index);
         taskFacts.set(task.id, facts);
         writes.set(`task:${task.id}`, {
           kind: "task",
           id: task.id,
-          create: { ...task },
+          create: { ...task, state: facts.state },
           changes: {},
         });
         break;
       }
       case "task.update": {
-        const { id, changes, baseChecklist } = mutation;
+        const { id, baseChecklist } = mutation;
         const current = taskFacts.get(id);
         if (!current) throw new Rejection("task_not_found", index);
         // チェックリストは配列をまるごと置き換えるので、ほかの画面が先に変えていたら断る（黙って消さない）
@@ -269,8 +297,12 @@ function planWrites(
           }
           checklistChecked.add(id);
         }
+        const changes = withConsistentState(current, mutation.changes);
         const next = overlay(current, changes);
         if (!isScheduleConsistent(next)) throw new Rejection("schedule_mismatch", index);
+        // 作業状態と Gate（D1 の CHECK 制約 tasks_gate_pair_check と二重に守る）
+        if (!isStateConsistent(next)) throw new Rejection("state_mismatch", index);
+        if (!isGateConsistent(next)) throw new Rejection("gate_mismatch", index);
         // 進行中のタスクは必ず今日にある（D1 の CHECK 制約 tasks_started_at_check と二重に守る）
         if (!isStartConsistent(next)) throw new Rejection("started_outside_today", index);
         if (next.projectId !== null && next.projectId !== current.projectId) {

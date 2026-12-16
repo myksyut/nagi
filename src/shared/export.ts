@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isScheduleConsistent, isStartConsistent } from "./model";
 import { idSchema, projectCreateSchema, taskCreateSchema, timestampSchema } from "./mutations";
+import { isGateConsistent, isStateConsistent, stateFromCompletion } from "./work-state";
 
 /**
  * 書き出し（`nagi export`）の JSON の形。端末のデータとクラウドで同じ形にして、取り込み（POST /api/import）も同じ形を受ける。
@@ -22,7 +23,11 @@ export const exportTaskSchema = z
     seq: z.int().nonnegative(),
   })
   .refine(isScheduleConsistent, "schedule_mismatch")
-  .refine(isStartConsistent, "started_outside_today");
+  .refine(isStartConsistent, "started_outside_today")
+  // 5 番目の版までの書き出しには state がない。完了の有無から決める（work-state.ts）
+  .transform((task) => ({ ...task, state: task.state ?? stateFromCompletion(task.completedAt) }))
+  .refine(isStateConsistent, "state_mismatch")
+  .refine(isGateConsistent, "gate_mismatch");
 
 export const exportProjectSchema = z.strictObject({
   ...projectCreateSchema.shape.project.shape,

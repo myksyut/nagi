@@ -188,6 +188,9 @@ describe("POST /api/import", () => {
     expect(rows.tasks).toEqual([
       {
         ...task,
+        state: "done",
+        gate: null,
+        gateStatus: null,
         updatedAt: WRITTEN_AT,
         seq: 2,
       },
