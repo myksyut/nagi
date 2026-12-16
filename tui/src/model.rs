@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 /// API の版。すべての呼び出しで X-Api-Version に付ける。Worker の受ける範囲（src/shared/api.ts の
 /// MIN_API_VERSION から API_VERSION まで）の外なら 409
-pub const API_VERSION: u32 = 3;
+pub const API_VERSION: u32 = 4;
 pub const API_VERSION_HEADER: &str = "X-Api-Version";
 
 /// 1つのまとまりに入れられる操作の数（Worker の上限）
@@ -67,6 +67,134 @@ impl Priority {
     }
 }
 
+/// 作業状態（6 番目の版。src/shared/work-state.ts と同じ値）。ボードに並べる順
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkState {
+    Todo,
+    Working,
+    ReadyForReview,
+    Done,
+    Blocked,
+}
+
+impl WorkState {
+    pub const ALL: [WorkState; 5] = [
+        WorkState::Todo,
+        WorkState::Working,
+        WorkState::ReadyForReview,
+        WorkState::Done,
+        WorkState::Blocked,
+    ];
+
+    /// 保存・JSON の名前
+    pub fn key(self) -> &'static str {
+        match self {
+            WorkState::Todo => "todo",
+            WorkState::Working => "working",
+            WorkState::ReadyForReview => "ready_for_review",
+            WorkState::Done => "done",
+            WorkState::Blocked => "blocked",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WorkState::Todo => "Todo",
+            WorkState::Working => "Working",
+            WorkState::ReadyForReview => "Ready for Review",
+            WorkState::Done => "Done",
+            WorkState::Blocked => "Blocked",
+        }
+    }
+
+    /// CLI で読む名前（ready_for_review は review・ready-for-review などでも書ける）
+    pub fn parse(text: &str) -> Option<WorkState> {
+        let key = text.trim().to_lowercase().replace(['-', ' '], "_");
+        Some(match key.as_str() {
+            "todo" => WorkState::Todo,
+            "working" | "wip" => WorkState::Working,
+            "ready_for_review" | "review" | "rfr" => WorkState::ReadyForReview,
+            "done" => WorkState::Done,
+            "blocked" => WorkState::Blocked,
+            _ => return None,
+        })
+    }
+}
+
+/// Gate が指す操作（本人の承認が要る操作。src/shared/work-state.ts と同じ値）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateKind {
+    DbWrite,
+    Deploy,
+    ExternalSend,
+    DataDelete,
+}
+
+impl GateKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            GateKind::DbWrite => "db_write",
+            GateKind::Deploy => "deploy",
+            GateKind::ExternalSend => "external_send",
+            GateKind::DataDelete => "data_delete",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GateKind::DbWrite => t(Msg::GateDbWrite),
+            GateKind::Deploy => "deploy",
+            GateKind::ExternalSend => t(Msg::GateExternalSend),
+            GateKind::DataDelete => t(Msg::GateDataDelete),
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<GateKind> {
+        let key = text.trim().to_lowercase().replace(['-', ' '], "_");
+        Some(match key.as_str() {
+            "db_write" | "db" => GateKind::DbWrite,
+            "deploy" => GateKind::Deploy,
+            "external_send" | "send" => GateKind::ExternalSend,
+            "data_delete" | "delete" => GateKind::DataDelete,
+            _ => return None,
+        })
+    }
+}
+
+/// Gate の承認の状態
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GateStatus {
+    Pending,
+    Approved,
+}
+
+impl GateStatus {
+    pub fn key(self) -> &'static str {
+        match self {
+            GateStatus::Pending => "pending",
+            GateStatus::Approved => "approved",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GateStatus::Pending => t(Msg::GatePending),
+            GateStatus::Approved => t(Msg::GateApproved),
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<GateStatus> {
+        Some(match text.trim().to_lowercase().as_str() {
+            "pending" | "承認待ち" => GateStatus::Pending,
+            "approved" | "承認済み" => GateStatus::Approved,
+            _ => return None,
+        })
+    }
+}
+
 /// 工数（ポイント）。少ない順
 pub const POINTS: [u8; 6] = [1, 2, 3, 5, 8, 13];
 
@@ -109,6 +237,15 @@ pub struct Task {
     pub started_at: Option<String>,
     pub priority: Option<Priority>,
     pub points: Option<u8>,
+    /// 作業状態（6 番目の版）。5 番目の版までの行（手元の複製に残っている行）にはないので None。
+    /// 読むときは work_state() を使う（completedAt から決める）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<WorkState>,
+    /// Gate が指す操作。gate_status と対で入る
+    #[serde(default)]
+    pub gate: Option<GateKind>,
+    #[serde(default)]
+    pub gate_status: Option<GateStatus>,
     pub created_at: String,
     pub updated_at: String,
     /// 削除した時刻（論理削除）
@@ -120,6 +257,31 @@ pub struct Task {
 impl Task {
     pub fn is_completed(&self) -> bool {
         self.completed_at.is_some()
+    }
+
+    /// 作業状態。完了（completedAt あり）なら Done。未完了なら state（なければ、または Done のままなら Todo）。
+    /// Worker が completedAt だけの変更から state をそろえるのと同じ規則（src/worker/sync/mutate.ts）
+    pub fn work_state(&self) -> WorkState {
+        if self.is_completed() {
+            return WorkState::Done;
+        }
+        match self.state {
+            None | Some(WorkState::Done) => WorkState::Todo,
+            Some(state) => state,
+        }
+    }
+
+    /// state が Done のときだけ completedAt が入る（state がない古い行は、どちらでもよい）
+    pub fn is_state_consistent(&self) -> bool {
+        match self.state {
+            None => true,
+            Some(state) => (state == WorkState::Done) == self.completed_at.is_some(),
+        }
+    }
+
+    /// Gate（操作と承認の状態）。片方だけなら None
+    pub fn gate_mark(&self) -> Option<(GateKind, GateStatus)> {
+        self.gate.zip(self.gate_status)
     }
 
     /// 進行中（startedAt があり、未完了）
@@ -230,6 +392,9 @@ changes_struct! {
         started_at: Option<String>,
         priority: Option<Priority>,
         points: Option<u8>,
+        state: Option<WorkState>,
+        gate: Option<GateKind>,
+        gate_status: Option<GateStatus>,
         deleted_at: Option<String>,
     }
 }

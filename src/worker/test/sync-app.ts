@@ -6,6 +6,7 @@ import { API_VERSION, API_VERSION_HEADER } from "../../shared/api";
 import type { Project, SyncRow, Task } from "../../shared/model";
 import { mutationBatchSchema, type ParsedMutationBatch } from "../../shared/mutations";
 import { rankAfter } from "../../shared/rank";
+import { stateFromCompletion } from "../../shared/work-state";
 import { type Db, getDb } from "../db/client";
 import {
   appliedMutations,
@@ -184,7 +185,7 @@ export async function setMeta(
 }
 
 /** 1つのINSERT文のバインド変数は100までなので、検証をバイパスした行の下ごしらえもこれで区切る */
-const INSERT_CHUNK_SIZE = 10;
+const INSERT_CHUNK_SIZE = 8;
 
 function chunkRows<T>(rows: readonly T[], size: number = INSERT_CHUNK_SIZE): T[][] {
   const chunks: T[][] = [];
@@ -243,6 +244,8 @@ export async function insertRawTask(
     rank: rankAfter(null),
     createdAt: now,
     updatedAt: now,
+    // 作業状態は、書かなければ完了の有無から決める（migrations/0006 と同じ規則）
+    state: stateFromCompletion(overrides.completedAt ?? null),
     ...overrides,
     id,
   });

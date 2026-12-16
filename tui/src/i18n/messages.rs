@@ -81,7 +81,11 @@ nagi — ターミナルで使う TODO アプリ
   nagi list [リスト] [...]   タスクの一覧を出す
   nagi show <ID>             タスクを1件、詳しく出す
   nagi update <ID> [...]     既存のタスクに足す・属性を付ける
-  nagi done <ID>             タスクを完了にする
+  nagi done <ID>             タスクを完了にする（状態を Done にするのと同じ）
+  nagi state <ID> <状態>     作業状態を置き換える（todo・working・ready_for_review・done・blocked）
+  nagi gate <ID> <操作> <pending|approved>
+                             Gate を置き換える（操作は db_write・deploy・external_send・data_delete。状態とは別の印）
+  nagi gate <ID> none        Gate を外す
   nagi projects              プロジェクトの一覧を出す
   nagi login                 ログインして、クラウドと同期する（GitHub のデバイスフロー。いまは招待した人だけ）
   nagi logout                ログアウトして、この端末のデータに戻る（送っていない変更があれば、消さずに止まる）
@@ -103,9 +107,15 @@ add の指定：
   --points <1|2|3|5|8|13>
   --add-check <項目>         チェックリストの項目（何度でも書ける）
 
-list の指定：
-  リスト                     inbox・today・upcoming・later・completed・all（省くと未完了のすべて）
-  --days <N>                 completed・all に出す完了の日数（今日を含む。既定は 14）
+list の指定（作業状態のボード。Todo・Working・Ready for Review・Done・Blocked の順に出す）：
+  状態                       todo・working・ready_for_review（review）・done（completed）・blocked・open・all
+                             （省くと Done 以外のすべて。日付で分ける inbox・today・upcoming・later は外した）
+  --state <状態,...>         状態で絞る（カンマで区切るか、何度でも書ける）
+  --gate <pending|approved|any|none>
+                             Gate で絞る（承認待ち・承認済み・Gate あり・Gate なし）
+  --gate-kind <操作>         Gate の操作で絞る（db_write・deploy・external_send・data_delete）
+  --project <名前|none>      プロジェクト（案件）で絞る
+  --days <N>                 Done に出す完了の日数（今日を含む。既定は 14）
 
 update の指定（足すものと属性だけ。タイトルの書き換え・メモの置き換え・チェックを外す・削除はできない）：
   --append-memo <文字>       メモの後ろに足す（同じ文字がすでにあれば足さない）
@@ -117,10 +127,10 @@ update の指定（足すものと属性だけ。タイトルの書き換え・�
                              add と同じ。--project・--deadline・--priority・--points は none で外す
   --keep-existing            すでに値がある締切・優先度・工数・プロジェクトは変えない
   --if-unchanged-since <updatedAt>
-                             読んだときの updatedAt と今が違えば、何も変えずに失敗する（done でも使える）
+                             読んだときの updatedAt と今が違えば、何も変えずに失敗する（done・state・gate でも使える）
 
 共通：
-  --json                     結果を JSON で出す（add・list・show・update・done・projects）
+  --json                     結果を JSON で出す（add・list・show・update・done・state・gate・projects）
   --out <ファイル>           export の書き出し先（省くと標準出力。--output でも同じ）
   --yes                      account delete で、確かめを聞かずに消す
   --dry-run                  import で、移さずに件数だけを出す
@@ -161,7 +171,6 @@ update の指定（足すものと属性だけ。タイトルの書き換え・�
     ListToday => "今日",
     ListScheduled => "予定",
     ListLater => "あとで",
-    CliInProgressSuffix => "（進行中）",
     CliMemoHeading => "メモ：",
     CliChecklistHeading => "チェックリスト：",
     CliWhatDeadline => "締切",
@@ -192,16 +201,33 @@ update の指定（足すものと属性だけ。タイトルの書き換え・�
     CliFlagOrFile => "--{0} と --{0}-file は、どちらか一方だけ渡します",
     CliFileUnreadable => "ファイルを読めません：{0}（{1}）",
     CliTaskNotFound => "タスクが見つかりません：{0}",
+    // cli.rs（作業状態と Gate）
+    CliStateUsage => "使い方：nagi state <ID> <todo|working|ready_for_review|done|blocked>",
+    CliGateUsage => "使い方：nagi gate <ID> <db_write|deploy|external_send|data_delete> <pending|approved>、外すときは nagi gate <ID> none",
+    CliDateListRemoved => "{0} は作業状態のボードから外しました。状態（todo・working・ready_for_review・done・blocked）か open・all で指してください",
+    CliUnknownState => "知らない状態です：{0}（todo・working・ready_for_review・done・blocked）",
+    CliUnknownGate => "知らない Gate です：{0}（db_write・deploy・external_send・data_delete）",
+    CliUnknownGateStatus => "知らない Gate の状態です：{0}（pending・approved）",
+    CliUnknownGateFilter => "知らない Gate の絞り込みです：{0}（pending・approved・any・none）",
+    CliMetaGate => "Gate：{0}・{1}",
+    CliDetailState => "  状態：{0}",
+    CliDetailGate => "  Gate：{0}",
+    CliGateNone => "なし",
+    CliGateWithStatus => "{0}（{1}）",
+    CliStateChanged => "状態を {0} にしました（前は {1}）：{2}",
+    CliGateChanged => "Gate を置き換えました（{0}）：{1}",
+    GateDbWrite => "本番DBへの書き込み",
+    GateExternalSend => "外部送信",
+    GateDataDelete => "データ削除",
+    GatePending => "承認待ち",
+    GateApproved => "承認済み",
     CliChangedElsewhere => "ほかで変更されています（今の updatedAt は {0}）。読み直してから、もう一度実行してください",
-    CliDetailList => "  リスト：{0}{1}",
-    CliDetailScheduled => "  予定：{0}",
     CliDetailDeadline => "  締切：{0}（{1}）",
     CliDetailProject => "  プロジェクト：{0}",
     CliDetailPriority => "  優先度：{0}",
     CliDetailPoints => "  工数：{0}",
     CliDetailUpdated => "  更新：{0}",
     CliAddedTo => "{0}に追加しました：{1}",
-    CliTodayHeading => "{0}（今日）",
     CliNoTasks => "タスクはありません",
     CliUpdated => "更新しました：{0}",
     CliNoChange => "変更はありません：{0}",

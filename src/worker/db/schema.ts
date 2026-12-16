@@ -11,6 +11,7 @@ import {
 import { BUCKETS, type ChecklistItem } from "../../shared/model";
 import { PROJECT_COLORS } from "../../shared/palette";
 import { type Points, PRIORITIES } from "../../shared/priority-points";
+import { GATE_KINDS, GATE_STATUSES, WORK_STATES } from "../../shared/work-state";
 
 /**
  * 利用者。タスク・プロジェクト・通し番号（meta）・セッションは、どれも利用者ごとに分ける（user_id）。
@@ -88,6 +89,12 @@ export const tasks = sqliteTable(
     priority: text("priority", { enum: PRIORITIES }),
     /** 3 番目の版で追加（migrations/0003）。1・2・3・5・8・13（CHECK で守る）。なしは NULL */
     points: integer("points").$type<Points>(),
+    /** 6 番目の版で追加（migrations/0006）。作業状態（CHECK で守る）。done のときだけ completed_at が入る */
+    state: text("state", { enum: WORK_STATES }).notNull().default("todo"),
+    /** 6 番目の版で追加（migrations/0006）。Gate が指す操作。なしは NULL。gate_status と対で入る */
+    gate: text("gate", { enum: GATE_KINDS }),
+    /** 6 番目の版で追加（migrations/0006）。pending・approved。なしは NULL */
+    gateStatus: text("gate_status", { enum: GATE_STATUSES }),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
     deletedAt: text("deleted_at"),
@@ -107,6 +114,21 @@ export const tasks = sqliteTable(
     // 優先度と工数は決まった値だけ（値の一覧は src/shared/priority-points.ts。API の検証と二重に守る）
     check("tasks_priority_check", sql`priority IS NULL OR priority IN ('high', 'medium', 'low')`),
     check("tasks_points_check", sql`points IS NULL OR points IN (1, 2, 3, 5, 8, 13)`),
+    // 作業状態と Gate（値の一覧は src/shared/work-state.ts。API の検証と二重に守る）
+    check(
+      "tasks_state_check",
+      sql`state IN ('todo', 'working', 'ready_for_review', 'done', 'blocked')`,
+    ),
+    check(
+      "tasks_gate_check",
+      sql`gate IS NULL OR gate IN ('db_write', 'deploy', 'external_send', 'data_delete')`,
+    ),
+    check(
+      "tasks_gate_status_check",
+      sql`gate_status IS NULL OR gate_status IN ('pending', 'approved')`,
+    ),
+    // gate と gate_status は対で入る
+    check("tasks_gate_pair_check", sql`(gate IS NULL) = (gate_status IS NULL)`),
   ],
 );
 

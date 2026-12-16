@@ -26,6 +26,7 @@ use crate::i18n::{Msg, fill};
 use crate::log;
 use crate::model::{
     Bucket, MAX_MUTATIONS_PER_BATCH, Mutation, MutationBatch, Project, RowKind, SyncRow, Task,
+    WorkState,
 };
 use crate::rank::{arrival_ranks, is_valid_rank};
 
@@ -303,6 +304,9 @@ fn plan(batch: &MutationBatch, facts: &mut Facts) -> Step<Plan> {
                     started_at: None,
                     priority: None,
                     points: None,
+                    state: None,
+                    gate: None,
+                    gate_status: None,
                     created_at: String::new(),
                     updated_at: String::new(),
                     deleted_at: None,
@@ -342,9 +346,26 @@ fn plan(batch: &MutationBatch, facts: &mut Facts) -> Step<Plan> {
                     return Err(Stop::Rejected("checklist_conflict"));
                 }
                 let mut next = current.clone();
+                // completedAt だけの変更（完了・完了の取り消し）には、そろう state を足す（Worker と同じ規則）
+                let mut changes = changes.clone();
+                if let Some(completed_at) = &changes.completed_at
+                    && changes.state.is_none()
+                {
+                    if completed_at.is_some() {
+                        changes.state = Some(Some(WorkState::Done));
+                    } else if current.state == Some(WorkState::Done) {
+                        changes.state = Some(Some(WorkState::Todo));
+                    }
+                }
                 changes.apply_to(&mut next);
                 if !next.is_schedule_consistent() {
                     return Err(Stop::Rejected("schedule_mismatch"));
+                }
+                if !next.is_state_consistent() {
+                    return Err(Stop::Rejected("state_mismatch"));
+                }
+                if next.gate.is_some() != next.gate_status.is_some() {
+                    return Err(Stop::Rejected("gate_mismatch"));
                 }
                 // 進行中のタスクは必ず今日にある
                 if !next.is_start_consistent() {

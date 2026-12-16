@@ -12,8 +12,10 @@ import type { SyncRow } from "./model";
  * これまでの版
  * - 2：進行中（tasks の startedAt）とプロジェクトの色（color）を足した
  * - 3：タスクの優先度（priority）と工数（points）を足した
+ * - 4：作業状態（state）と Gate（gate・gateStatus）を足した（work-state.ts）。3 の nagi は state を送らないが、
+ *   completedAt の変更から state をサーバーがそろえるので、受け続ける
  */
-export const API_VERSION = 3;
+export const API_VERSION = 4;
 export const MIN_API_VERSION = 3;
 export const API_VERSION_HEADER = "X-Api-Version";
 /** 版が古すぎる nagi に、409 の本文で示す入手先 */
@@ -80,6 +82,10 @@ export type InvalidRequestReason =
   /** 変えたあとの行で、startedAt があるのに bucket が today でない（進行中のタスクは必ず今日にある） */
   | "started_outside_today"
   | "project_has_open_tasks"
+  /** 変えたあとの行で、state が done なのに completedAt がない、または done でないのに completedAt がある */
+  | "state_mismatch"
+  /** 変えたあとの行で、gate と gateStatus の片方だけが入っている */
+  | "gate_mismatch"
   /** チェックリストの今の配列が、操作に添えられた「変える前の配列」と違う（ほかの画面が先に変えた） */
   | "checklist_conflict"
   /** 利用者ごとの行数の上限（MAX_TASKS_PER_USER、MAX_PROJECTS_PER_USER）を超える作成 */

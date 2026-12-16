@@ -3,6 +3,7 @@ import { BUCKETS } from "./model";
 import { PROJECT_COLORS } from "./palette";
 import { POINTS, PRIORITIES } from "./priority-points";
 import { isValidRank } from "./rank";
+import { GATE_KINDS, GATE_STATUSES, WORK_STATES } from "./work-state";
 
 /**
  * 操作（/api/mutate）の検証スキーマ。画面とサーバーで同じものを使う。
@@ -41,6 +42,10 @@ export const projectColorSchema = z.enum(PROJECT_COLORS);
 export const prioritySchema = z.enum(PRIORITIES);
 /** 工数。決まった値だけ（priority-points.ts） */
 export const pointsSchema = z.literal(POINTS);
+/** 作業状態・Gate。決まった値だけ（work-state.ts） */
+export const workStateSchema = z.enum(WORK_STATES);
+export const gateKindSchema = z.enum(GATE_KINDS);
+export const gateStatusSchema = z.enum(GATE_STATUSES);
 /** 空白だけのタイトルや名前は不可 */
 /**
  * 上限つきの文字列。zod の `.max()` は Unicode のコードポイントで数えるので、
@@ -74,6 +79,14 @@ const taskFields = {
   priority: prioritySchema.nullable(),
   /** 工数。完了済みのタスクにも付けられる */
   points: pointsSchema.nullable(),
+  /**
+   * 作業状態。done にするときは同じ操作で completedAt を入れ、done から外すときは completedAt を null にする
+   * （そろっていなければ state_mismatch）。completedAt だけを送る古い nagi の操作は、サーバーが state をそろえる
+   */
+  state: workStateSchema,
+  /** Gate。gate と gateStatus は、どちらも null か、どちらも入っている（そうでなければ gate_mismatch） */
+  gate: gateKindSchema.nullable(),
+  gateStatus: gateStatusSchema.nullable(),
   deletedAt: timestampSchema.nullable(),
 };
 
@@ -95,6 +108,10 @@ export const taskCreateSchema = z.strictObject({
     checklist: taskFields.checklist.default(() => []),
     priority: taskFields.priority.default(null),
     points: taskFields.points.default(null),
+    /** 省くと todo（作成では done にできない。completedAt を持たないので） */
+    state: taskFields.state.optional(),
+    gate: taskFields.gate.default(null),
+    gateStatus: taskFields.gateStatus.default(null),
   }),
 });
 

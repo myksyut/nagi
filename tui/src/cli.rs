@@ -23,11 +23,11 @@ use crate::data::{
     AddTask, Destination, Failure, Notice, OpResult, PerformOptions, SaveFailure, StopReason,
     Store, open_store,
 };
-use crate::dates::{
-    add_days, deadline_status, format_day_heading, format_short_date_with_weekday, parse_date_input,
-};
+use crate::dates::{add_days, deadline_status, format_short_date_with_weekday, parse_date_input};
 use crate::i18n::{Msg, fill, t};
-use crate::model::{Bucket, ChecklistItem, POINTS, Priority, Task, TaskChanges};
+use crate::model::{
+    ChecklistItem, GateKind, GateStatus, POINTS, Priority, Task, TaskChanges, WorkState,
+};
 use crate::ui::text::fold;
 use crate::upgrade::{upgrade_message, waiting_message};
 
@@ -56,23 +56,55 @@ pub struct AddArgs {
     pub json: bool,
 }
 
+/// 一覧の範囲（作業状態のボード。日付で分けるリスト（受信箱・今日・予定・あとで）は外した）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListName {
-    /// 未完了のすべて（受信箱・今日・予定・あとで）
+    /// Done 以外のすべて（Todo・Working・Ready for Review・Blocked）
     Open,
-    Inbox,
-    Today,
-    Upcoming,
-    Later,
-    Completed,
-    /// 未完了のすべてと、直近に完了したもの
+    /// 1つの状態だけ（Done は、直近 days 日に完了したもの）
+    State(WorkState),
+    /// Done 以外のすべてと、直近に完了したもの
     All,
+}
+
+/// Gate での絞り込み
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateFilter {
+    /// Gate があるもの（承認待ちか承認済み）
+    Any,
+    /// Gate がないもの
+    None,
+    Status(GateStatus),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ListArgs {
     pub list: ListName,
     pub days: i64,
+    /// --state で絞る状態（空なら list のとおり）
+    pub states: Vec<WorkState>,
+    pub gate: Option<GateFilter>,
+    pub gate_kind: Option<GateKind>,
+    /// プロジェクト（案件）の名前。none ならプロジェクトなし
+    pub project: Option<String>,
+    pub json: bool,
+}
+
+/// 状態を置き換える
+#[derive(Debug, PartialEq, Eq)]
+pub struct StateArgs {
+    pub id: String,
+    pub state: WorkState,
+    pub if_unchanged_since: Option<String>,
+    pub json: bool,
+}
+
+/// Gate を置き換える（None は外す）
+#[derive(Debug, PartialEq, Eq)]
+pub struct GateArgs {
+    pub id: String,
+    pub gate: Option<(GateKind, GateStatus)>,
+    pub if_unchanged_since: Option<String>,
     pub json: bool,
 }
 
@@ -134,6 +166,8 @@ pub enum Command {
     Show(ShowArgs),
     Update(UpdateArgs),
     Done(DoneArgs),
+    SetState(StateArgs),
+    SetGate(GateArgs),
     Projects {
         json: bool,
     },
@@ -183,7 +217,10 @@ pub fn lang_flag(args: &[String]) -> Option<String> {
 }
 
 /// 値を取る指定
-const VALUE_FLAGS: [&str; 17] = [
+const VALUE_FLAGS: [&str; 20] = [
+    "state",
+    "gate",
+    "gate-kind",
     "server",
     "lang",
     "memo",
@@ -323,9 +360,22 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         Some((&"list", names)) => {
             let list = match names {
                 [] => ListName::Open,
-                [name] => list_name(name).ok_or(fill(Msg::CliUnknownList, &[&name]))?,
+                [name] => list_name(name)?,
                 _ => return Err(t(Msg::CliListTakesOne).to_string()),
             };
+            let mut states = Vec::new();
+            for text in take_all(values, "state") {
+                for part in text.split(',').filter(|part| !part.trim().is_empty()) {
+                    states.push(parse_state(part)?);
+                }
+            }
+            let gate = take(values, "gate")
+                .map(|text| parse_gate_filter(&text))
+                .transpose()?;
+            let gate_kind = take(values, "gate-kind")
+                .map(|text| parse_gate_kind(&text))
+                .transpose()?;
+            let project = take(values, "project");
             let days = match take(values, "days") {
                 None => DEFAULT_COMPLETED_DAYS,
                 Some(text) => text
@@ -334,7 +384,42 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                     .filter(|days| (1..=3660).contains(days))
                     .ok_or(fill(Msg::CliDaysInvalid, &[&text]))?,
             };
-            Command::List(ListArgs { list, days, json })
+            Command::List(ListArgs {
+                list,
+                days,
+                states,
+                gate,
+                gate_kind,
+                project,
+                json,
+            })
+        }
+        Some((&"state", rest)) => {
+            let [id, state] = rest else {
+                return Err(t(Msg::CliStateUsage).to_string());
+            };
+            Command::SetState(StateArgs {
+                id: id.to_string(),
+                state: parse_state(state)?,
+                if_unchanged_since: take(values, "if-unchanged-since"),
+                json,
+            })
+        }
+        Some((&"gate", rest)) => {
+            let gate = match rest {
+                [_, "none" | "clear"] => None,
+                [_, kind, status] => Some((
+                    parse_gate_kind(kind)?,
+                    GateStatus::parse(status).ok_or(fill(Msg::CliUnknownGateStatus, &[status]))?,
+                )),
+                _ => return Err(t(Msg::CliGateUsage).to_string()),
+            };
+            Command::SetGate(GateArgs {
+                id: rest[0].to_string(),
+                gate,
+                if_unchanged_since: take(values, "if-unchanged-since"),
+                json,
+            })
         }
         Some((&"show", ids)) => Command::Show(ShowArgs {
             id: single_id("show", ids)?,
@@ -412,17 +497,37 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
     Ok(Invocation { server, command })
 }
 
-fn list_name(name: &str) -> Option<ListName> {
-    Some(match name {
-        "inbox" | "受信箱" => ListName::Inbox,
-        "today" | "今日" => ListName::Today,
-        "upcoming" | "予定" => ListName::Upcoming,
-        "later" | "あとで" => ListName::Later,
-        "completed" | "完了" => ListName::Completed,
+fn list_name(name: &str) -> Result<ListName, String> {
+    Ok(match name {
+        "inbox" | "受信箱" | "today" | "今日" | "upcoming" | "予定" | "later" | "あとで" =>
+        {
+            return Err(fill(Msg::CliDateListRemoved, &[&name]));
+        }
+        "completed" | "完了" => ListName::State(WorkState::Done),
         "open" => ListName::Open,
         "all" | "すべて" => ListName::All,
-        _ => return None,
+        other => {
+            ListName::State(WorkState::parse(other).ok_or(fill(Msg::CliUnknownList, &[&other]))?)
+        }
     })
+}
+
+fn parse_state(text: &str) -> Result<WorkState, String> {
+    WorkState::parse(text).ok_or(fill(Msg::CliUnknownState, &[&text]))
+}
+
+fn parse_gate_kind(text: &str) -> Result<GateKind, String> {
+    GateKind::parse(text).ok_or(fill(Msg::CliUnknownGate, &[&text]))
+}
+
+fn parse_gate_filter(text: &str) -> Result<GateFilter, String> {
+    match text.trim().to_lowercase().as_str() {
+        "any" => Ok(GateFilter::Any),
+        "none" => Ok(GateFilter::None),
+        other => GateStatus::parse(other)
+            .map(GateFilter::Status)
+            .ok_or(fill(Msg::CliUnknownGateFilter, &[&text])),
+    }
 }
 
 /// 標準出力へ1行書く。パイプの先が先に閉じたとき（`| head` など）は、黙って終わる
@@ -636,17 +741,27 @@ fn find_project(store: &Store, name: &str) -> Result<String, String> {
     }
 }
 
-/// タスクが今あるリストの名前（JSON 用、表示用）
+/// タスクの作業状態の名前（JSON 用、表示用）。日付で分けるリストは、作業状態のボードでは使わない
 fn list_of(task: &Task) -> (&'static str, &'static str) {
-    if task.is_completed() {
-        return ("completed", t(Msg::ListCompleted));
+    let state = task.work_state();
+    (state.key(), state.label())
+}
+
+/// 作業状態の印
+fn state_glyph(state: WorkState) -> &'static str {
+    match state {
+        WorkState::Todo => "○",
+        WorkState::Working => "◐",
+        WorkState::ReadyForReview => "◎",
+        WorkState::Done => "●",
+        WorkState::Blocked => "⊘",
     }
-    match task.bucket {
-        Bucket::Inbox => ("inbox", t(Msg::ListInbox)),
-        Bucket::Today => ("today", t(Msg::ListToday)),
-        Bucket::Scheduled => ("upcoming", t(Msg::ListScheduled)),
-        Bucket::Later => ("later", t(Msg::ListLater)),
-    }
+}
+
+/// Gate の表示（なければ None）
+fn gate_text(task: &Task) -> Option<String> {
+    task.gate_mark()
+        .map(|(kind, status)| fill(Msg::CliMetaGate, &[&kind.label(), &status.label()]))
 }
 
 fn task_json(store: &Store, task: &Task) -> Value {
@@ -660,8 +775,9 @@ fn task_json(store: &Store, task: &Task) -> Value {
         "id": task.id,
         "title": task.title,
         "memo": task.memo,
-        "list": list_of(task).0,
-        "scheduledOn": task.scheduled_on,
+        "state": task.work_state().key(),
+        "gate": task.gate_mark().map(|(kind, _)| kind.key()),
+        "gateStatus": task.gate_mark().map(|(_, status)| status.key()),
         "deadlineOn": task.deadline_on,
         "project": project,
         "priority": task.priority,
@@ -677,21 +793,15 @@ fn task_json(store: &Store, task: &Task) -> Value {
 /// 人が読むための1行
 fn task_line(store: &Store, task: &Task) -> String {
     let today = &store.today;
-    let glyph = if task.is_completed() {
-        "●"
-    } else if task.is_in_progress() {
-        "◐"
-    } else {
-        "○"
-    };
+    let glyph = state_glyph(task.work_state());
     let mut meta: Vec<String> = Vec::new();
-    if !task.is_completed() {
-        if let Some(on) = &task.scheduled_on {
-            meta.push(format_short_date_with_weekday(on, today));
-        }
-        if let Some(on) = &task.deadline_on {
-            meta.push(deadline_status(on, today).1);
-        }
+    if let Some(gate) = gate_text(task) {
+        meta.push(gate);
+    }
+    if let Some(on) = &task.deadline_on
+        && !task.is_completed()
+    {
+        meta.push(deadline_status(on, today).1);
     }
     if let Some(project) = task
         .project_id
@@ -707,11 +817,13 @@ fn task_line(store: &Store, task: &Task) -> String {
     if let Some(points) = task.points {
         meta.push(format!("{points}pt"));
     }
+    // id の頭 8 文字（show・update・state・gate には、--json の id を全部渡す）
+    let short: String = task.id.chars().take(8).collect();
     if meta.is_empty() {
-        format!("  {glyph} {}", task.title)
+        format!("  {glyph} {}  [{short}]", task.title)
     } else {
         format!(
-            "  {glyph} {}  （{}）",
+            "  {glyph} {}  （{}）  [{short}]",
             task.title,
             meta.join(t(Msg::ListSeparator))
         )
@@ -828,18 +940,12 @@ fn ensure_unchanged(task: &Task, expected: Option<&str>) -> Result<(), String> {
 fn task_detail(store: &Store, task: &Task) -> String {
     let today = &store.today;
     let mut lines = vec![task.title.clone()];
-    let state = if task.is_in_progress() {
-        t(Msg::CliInProgressSuffix)
-    } else {
-        ""
-    };
-    lines.push(fill(Msg::CliDetailList, &[&list_of(task).1, &state]));
-    if let Some(on) = &task.scheduled_on {
-        lines.push(fill(
-            Msg::CliDetailScheduled,
-            &[&format_short_date_with_weekday(on, today)],
-        ));
-    }
+    lines.push(fill(Msg::CliDetailState, &[&task.work_state().label()]));
+    let gate = task
+        .gate_mark()
+        .map(|(kind, status)| fill(Msg::CliGateWithStatus, &[&kind.label(), &status.label()]))
+        .unwrap_or_else(|| t(Msg::CliGateNone).to_string());
+    lines.push(fill(Msg::CliDetailGate, &[&gate]));
     if let Some(on) = &task.deadline_on {
         lines.push(fill(
             Msg::CliDetailDeadline,
@@ -962,62 +1068,197 @@ fn list(config: &Config, args: ListArgs) -> Result<(), String> {
     let mut session = Session::open(config)?;
     session.sync()?;
     let store = &session.store;
-    let lists = store.lists();
-    // 見出しと、その中のタスク（上から出す順）
-    let mut groups: Vec<(String, Vec<&String>)> = Vec::new();
-    for (name, label, ids) in [
-        (ListName::Inbox, t(Msg::ListInbox), &lists.inbox),
-        (ListName::Today, t(Msg::ListToday), &lists.today),
-        (ListName::Upcoming, t(Msg::ListScheduled), &lists.scheduled),
-        (ListName::Later, t(Msg::ListLater), &lists.later),
-    ] {
-        if matches!(args.list, ListName::Open | ListName::All) || args.list == name {
-            groups.push((label.to_string(), ids.iter().collect()));
+    // 出す状態（ボードの順）
+    let shown: Vec<WorkState> = if !args.states.is_empty() {
+        WorkState::ALL
+            .into_iter()
+            .filter(|state| args.states.contains(state))
+            .collect()
+    } else {
+        match args.list {
+            ListName::Open => WorkState::ALL
+                .into_iter()
+                .filter(|state| *state != WorkState::Done)
+                .collect(),
+            ListName::State(state) => vec![state],
+            ListName::All => WorkState::ALL.to_vec(),
+        }
+    };
+    // プロジェクト（案件）で絞る。none はプロジェクトなし
+    let project: Option<Option<String>> = match args.project.as_deref() {
+        None => None,
+        Some("none") => Some(None),
+        Some(name) => Some(Some(find_project(store, name)?)),
+    };
+    // Done は、今日を含む days 日ぶん（completedAt の日付で見る）
+    let since = add_days(&store.today, -(args.days - 1));
+    let matches = |task: &Task| -> bool {
+        if task.deleted_at.is_some() {
+            return false;
+        }
+        let state = task.work_state();
+        if !shown.contains(&state) {
+            return false;
+        }
+        if state == WorkState::Done
+            && task
+                .completed_at
+                .as_deref()
+                .is_none_or(|at| at.get(..10).unwrap_or("") < since.as_str())
+        {
+            return false;
+        }
+        if let Some(project) = &project
+            && task.project_id != *project
+        {
+            return false;
+        }
+        let gate = task.gate_mark();
+        match args.gate {
+            None => {}
+            Some(GateFilter::Any) if gate.is_none() => return false,
+            Some(GateFilter::None) if gate.is_some() => return false,
+            Some(GateFilter::Status(status)) if gate.map(|(_, s)| s) != Some(status) => {
+                return false;
+            }
+            _ => {}
+        }
+        if let Some(kind) = args.gate_kind
+            && gate.map(|(k, _)| k) != Some(kind)
+        {
+            return false;
+        }
+        true
+    };
+    let mut groups: Vec<(WorkState, Vec<&Task>)> =
+        shown.iter().map(|state| (*state, Vec::new())).collect();
+    for task in store.replica.tasks().filter(|task| matches(task)) {
+        if let Some((_, tasks)) = groups
+            .iter_mut()
+            .find(|(state, _)| *state == task.work_state())
+        {
+            tasks.push(task);
         }
     }
-    if matches!(args.list, ListName::Completed | ListName::All) {
-        // 今日を含む days 日ぶん（論理日付）
-        let since = add_days(&store.today, -(args.days - 1));
-        groups.push((
-            fill(
-                Msg::CliTodayHeading,
-                &[&format_day_heading(&store.today, &store.today)],
-            ),
-            lists.completed_today.iter().collect(),
-        ));
-        for day in lists.logbook.iter().filter(|day| day.date >= since) {
-            groups.push((
-                format_day_heading(&day.date, &store.today),
-                day.tasks.iter().collect(),
-            ));
+    for (state, tasks) in &mut groups {
+        if *state == WorkState::Done {
+            // 新しく完了した順
+            tasks.sort_by(|a, b| b.completed_at.cmp(&a.completed_at));
+        } else {
+            // 優先度（高い順・なしは最後）、締切（近い順・なしは最後）、作った順
+            tasks.sort_by(|a, b| {
+                let priority = |task: &Task| task.priority.map_or(usize::MAX, Priority::order);
+                let deadline =
+                    |task: &Task| task.deadline_on.clone().unwrap_or_else(|| "9999".into());
+                (priority(a), deadline(a), &a.created_at).cmp(&(
+                    priority(b),
+                    deadline(b),
+                    &b.created_at,
+                ))
+            });
         }
     }
-    let task = |id: &&String| store.replica.task(id);
     if args.json {
         let tasks: Vec<Value> = groups
             .iter()
-            .flat_map(|(_, ids)| ids.iter().filter_map(task))
+            .flat_map(|(_, tasks)| tasks.iter())
             .map(|task| task_json(store, task))
             .collect();
         emit!("{}", Value::Array(tasks));
         return Ok(());
     }
     let mut any = false;
-    for (label, ids) in &groups {
-        if ids.is_empty() {
+    for (state, tasks) in &groups {
+        if tasks.is_empty() {
             continue;
         }
         if any {
             emit("");
         }
         any = true;
-        emit!("{label}（{}）", ids.len());
-        for task in ids.iter().filter_map(task) {
+        emit!("{}（{}）", state.label(), tasks.len());
+        for task in tasks {
             emit!("{}", task_line(store, task));
         }
     }
     if !any {
         emit(t(Msg::CliNoTasks));
+    }
+    Ok(())
+}
+
+/// 状態を置き換える。Done にするときは完了の時刻も入れ、Done から外すときは完了を取り消す（Worker の約束）
+fn set_state(config: &Config, args: StateArgs) -> Result<(), String> {
+    let mut session = Session::open(config)?;
+    session.sync_to_write()?;
+    let task = find_task(&session.store, &args.id)?;
+    ensure_unchanged(&task, args.if_unchanged_since.as_deref())?;
+    let before = task.work_state();
+    let mut changes = TaskChanges::default();
+    if before != args.state || task.state.is_some_and(|state| state != args.state) {
+        changes.state = Some(Some(args.state));
+        match (args.state == WorkState::Done, task.is_completed()) {
+            (true, false) => changes.completed_at = Some(Some(session.store.now_iso())),
+            (false, true) => changes.completed_at = Some(None),
+            _ => {}
+        }
+    }
+    let changed = !changes.is_empty();
+    if changed {
+        accepted(
+            session
+                .store
+                .update_task(&task.id, changes, PerformOptions::default()),
+        )?;
+        session.flush()?;
+    }
+    let store = &session.store;
+    let after = find_task(store, &args.id)?;
+    if args.json {
+        emit!("{}", task_json(store, &after));
+    } else if changed {
+        emit(&fill(
+            Msg::CliStateChanged,
+            &[&after.work_state().label(), &before.label(), &after.title],
+        ));
+    } else {
+        emit(&fill(Msg::CliNoChange, &[&after.title]));
+    }
+    Ok(())
+}
+
+/// Gate を置き換える（状態は変えない。Ready for Review と同時に持てる）
+fn set_gate(config: &Config, args: GateArgs) -> Result<(), String> {
+    let mut session = Session::open(config)?;
+    session.sync_to_write()?;
+    let task = find_task(&session.store, &args.id)?;
+    ensure_unchanged(&task, args.if_unchanged_since.as_deref())?;
+    let mut changes = TaskChanges::default();
+    let (kind, status) = args.gate.unzip();
+    if task.gate != kind {
+        changes.gate = Some(kind);
+    }
+    if task.gate_status != status {
+        changes.gate_status = Some(status);
+    }
+    let changed = !changes.is_empty();
+    if changed {
+        accepted(
+            session
+                .store
+                .update_task(&task.id, changes, PerformOptions::default()),
+        )?;
+        session.flush()?;
+    }
+    let store = &session.store;
+    let after = find_task(store, &args.id)?;
+    if args.json {
+        emit!("{}", task_json(store, &after));
+    } else if changed {
+        let gate = gate_text(&after).unwrap_or_else(|| t(Msg::CliGateNone).to_string());
+        emit(&fill(Msg::CliGateChanged, &[&gate, &after.title]));
+    } else {
+        emit(&fill(Msg::CliNoChange, &[&after.title]));
     }
     Ok(())
 }
@@ -1607,6 +1848,8 @@ pub fn run(config: &Config, command: Command) -> ExitCode {
         Command::Show(args) => show(config, args),
         Command::Update(args) => update(config, args),
         Command::Done(args) => done(config, args),
+        Command::SetState(args) => set_state(config, args),
+        Command::SetGate(args) => set_gate(config, args),
         Command::Projects { json } => projects(config, json),
         Command::Login => login(config),
         Command::Logout { discard_unsent } => logout(config, discard_unsent),
@@ -1724,32 +1967,61 @@ mod tests {
         assert!(parsed(&["add", "x", "--unknown"]).is_err());
     }
 
+    fn list_args(list: ListName, days: i64, json: bool) -> ListArgs {
+        ListArgs {
+            list,
+            days,
+            states: Vec::new(),
+            gate: None,
+            gate_kind: None,
+            project: None,
+            json,
+        }
+    }
+
     #[test]
     fn list_は_リストと日数を読む() {
         assert_eq!(
             command(&["list"]),
-            Command::List(ListArgs {
-                list: ListName::Open,
-                days: DEFAULT_COMPLETED_DAYS,
-                json: false
-            })
+            Command::List(list_args(ListName::Open, DEFAULT_COMPLETED_DAYS, false))
         );
-        assert_eq!(
-            command(&["list", "受信箱", "--json"]),
-            Command::List(ListArgs {
-                list: ListName::Inbox,
-                days: DEFAULT_COMPLETED_DAYS,
-                json: true
-            })
-        );
+        // 日付で分けるリストは、作業状態のボードから外した
+        assert!(parsed(&["list", "受信箱", "--json"]).is_err());
+        assert!(parsed(&["list", "today"]).is_err());
         assert_eq!(
             command(&["list", "completed", "--days", "3"]),
+            Command::List(list_args(ListName::State(WorkState::Done), 3, false))
+        );
+        assert_eq!(
+            command(&["list", "review", "--json"]),
+            Command::List(list_args(
+                ListName::State(WorkState::ReadyForReview),
+                DEFAULT_COMPLETED_DAYS,
+                true
+            ))
+        );
+        assert_eq!(
+            command(&[
+                "list",
+                "--state",
+                "working,blocked",
+                "--gate",
+                "pending",
+                "--gate-kind",
+                "deploy",
+                "--project",
+                "mhub"
+            ]),
             Command::List(ListArgs {
-                list: ListName::Completed,
-                days: 3,
-                json: false
+                states: vec![WorkState::Working, WorkState::Blocked],
+                gate: Some(GateFilter::Status(GateStatus::Pending)),
+                gate_kind: Some(GateKind::Deploy),
+                project: Some("mhub".into()),
+                ..list_args(ListName::Open, DEFAULT_COMPLETED_DAYS, false)
             })
         );
+        assert!(parsed(&["list", "--state", "doing"]).is_err());
+        assert!(parsed(&["list", "--gate", "maybe"]).is_err());
         assert!(parsed(&["list", "somewhere"]).is_err());
         assert!(parsed(&["list", "--days", "0"]).is_err());
         assert!(parsed(&["list", "--memo", "x"]).is_err());
@@ -1809,12 +2081,38 @@ mod tests {
         );
         assert_eq!(
             command(&["list", "all"]),
-            Command::List(ListArgs {
-                list: ListName::All,
-                days: DEFAULT_COMPLETED_DAYS,
+            Command::List(list_args(ListName::All, DEFAULT_COMPLETED_DAYS, false))
+        );
+        assert_eq!(
+            command(&["state", "0199-aaaa", "ready-for-review", "--json"]),
+            Command::SetState(StateArgs {
+                id: "0199-aaaa".into(),
+                state: WorkState::ReadyForReview,
+                if_unchanged_since: None,
+                json: true
+            })
+        );
+        assert_eq!(
+            command(&["gate", "0199-aaaa", "deploy", "pending"]),
+            Command::SetGate(GateArgs {
+                id: "0199-aaaa".into(),
+                gate: Some((GateKind::Deploy, GateStatus::Pending)),
+                if_unchanged_since: None,
                 json: false
             })
         );
+        assert_eq!(
+            command(&["gate", "0199-aaaa", "none"]),
+            Command::SetGate(GateArgs {
+                id: "0199-aaaa".into(),
+                gate: None,
+                if_unchanged_since: None,
+                json: false
+            })
+        );
+        assert!(parsed(&["state", "0199-aaaa"]).is_err());
+        assert!(parsed(&["gate", "0199-aaaa", "deploy"]).is_err());
+        assert!(parsed(&["gate", "0199-aaaa", "deploy", "maybe"]).is_err());
         // メモは、ファイルからも渡せる
         assert_eq!(
             command(&["add", "x", "--memo-file", "memo.txt"]),
